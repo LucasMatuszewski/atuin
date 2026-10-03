@@ -72,15 +72,11 @@ pub enum BuildError {
 impl AiSessionRecord {
     const MESSAGE_KIND: u8 = 0;
 
-    /// The version [`Self::serialize`] writes. The body is positional, so any change to
-    /// [`Message`]'s fields, or their order, needs a new version: a build that does not know a
-    /// version holds its records until an upgrade, rather than misreading them.
-    ///
-    /// - v0: named-field msgpack, without [`Message::atuin_id`].
-    /// - v1: positional msgpack.
+    /// v0: named msgpack, without [`Message::atuin_id`]. v1: positional, so any change to
+    /// [`Message`]'s fields needs a new version.
     pub const VERSION: RecordVersion = RecordVersion::V1;
 
-    /// A kind byte, then the body as positional msgpack (see [`Self::VERSION`]).
+    /// A kind byte, then the positional msgpack body.
     #[must_use]
     pub fn serialize(&self) -> Vec<u8> {
         match self {
@@ -92,15 +88,13 @@ impl AiSessionRecord {
         }
     }
 
-    /// A record body written at `version`.
     pub fn deserialize(bytes: &[u8], version: &RecordVersion) -> Result<Self, DecodeError> {
         let (&kind, body) = bytes.split_first().ok_or(DecodeError::Empty)?;
         if kind != Self::MESSAGE_KIND {
             return Err(DecodeError::UnknownKind(kind));
         }
 
-        // msgpack structs decode from a map by name or from an array by position, so both
-        // versions read the same way: v0's missing `atuin_id` reads as absent.
+        // from_slice reads a map by name (v0) or an array by position (v1).
         match version {
             RecordVersion::V0 | RecordVersion::V1 => {
                 Ok(Self::Message(rmp_serde::from_slice(body)?))

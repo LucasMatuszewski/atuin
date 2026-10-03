@@ -441,7 +441,6 @@ mod tests {
         assert!(direct_match(&source, "flaky").await.unwrap().is_none());
     }
 
-    /// A session's atuin id, whole or as a prefix past its timestamp, resumes it directly.
     #[rstest]
     #[case::whole(32)]
     #[case::past_the_timestamp(13)]

@@ -66,12 +66,9 @@ pub struct HarnessSession {
     pub session: NativeSessionId,
 }
 
-/// Atuin's own id for an AI session, the same for every harness and on every host: a UUIDv7
-/// [minted](Self::mint) when a session is first captured, or for a session whose records predate
-/// it, [derived](HarnessSession::atuin_id).
+/// Atuin's id for an AI session, the same across harnesses and hosts.
 //
-// Like `HistoryId`, it displays as the simple (hyphen-less) form, and only that form's prefixes
-// name it. The sidecar stores its 16 bytes.
+// Displays as simple hex, like `HistoryId`.
 #[derive(
     Clone,
     Copy,
@@ -93,8 +90,7 @@ pub struct HarnessSession {
 pub struct AtuinSessionId(Uuid);
 
 impl AtuinSessionId {
-    /// A new id for a session first captured here: a UUIDv7 at `started_at`, its other bits
-    /// random. Every row then carries it ([`Message::atuin_id`]).
+    /// A random UUIDv7 at `started_at`.
     #[must_use]
     pub fn mint(started_at: OffsetDateTime) -> Self {
         let millis = u64::try_from(started_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
@@ -106,9 +102,8 @@ impl AtuinSessionId {
         self.0.as_bytes()
     }
 
-    /// The ids starting with `prefix`, as displayed: from the lowest to the highest, inclusive.
-    /// `None` for a prefix that is not hex digits, or is longer than an id. An empty one spans
-    /// every id.
+    /// The inclusive range of ids whose displayed form starts with `prefix`; `None` when it isn't
+    /// hex or is too long.
     #[must_use]
     pub fn prefix_range(prefix: &str) -> Option<(Self, Self)> {
         if prefix.len() > 32 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -122,7 +117,6 @@ impl AtuinSessionId {
         Some((bound('0')?, bound('f')?))
     }
 
-    /// Whether this id starts with `prefix`, as displayed (see [`Self::prefix_range`]).
     #[must_use]
     pub fn has_prefix(&self, prefix: &str) -> bool {
         Self::prefix_range(prefix).is_some_and(|(low, high)| (low..=high).contains(self))
@@ -132,25 +126,17 @@ impl AtuinSessionId {
 impl std::str::FromStr for AtuinSessionId {
     type Err = uuid::Error;
 
-    /// Either form of a whole id: simple, as displayed, or hyphenated.
+    /// Accepts the simple or hyphenated form.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(Self(Uuid::parse_str(s)?))
     }
 }
 
 impl HarnessSession {
-    /// The atuin id of a session whose records predate the id (v0), which carry none: every host
-    /// derives the same one from the session itself. Capture [mints](AtuinSessionId::mint) the
-    /// id of any other session. A UUIDv7. A native id that already is one (Codex's) is the id.
-    /// Otherwise:
-    ///
-    /// - the timestamp is when the session started: the time an opencode `ses_` id encodes, or
-    ///   else `started_at`, the earliest message stored;
-    /// - the 74 bits after the version and variant are the first bytes of the little-endian
-    ///   xxh3-128 hash of `"{harness repr}:{native id}"`.
-    ///
-    /// Derived from a later row, the timestamp is later, so the id is larger: a session settles
-    /// on the one derived from its earliest row (see the sidecar's `atuin_id` migration).
+    /// The id for a session whose records predate stored ids (v0), so every host derives the same
+    /// one. A native UUIDv7 (Codex) is reused. Otherwise it's a UUIDv7 at the session's start
+    /// (from an opencode `ses_` id, else `started_at`), its other bits the little-endian
+    /// xxh3-128 of `"{harness repr}:{native id}"`.
     #[must_use]
     pub fn atuin_id(&self, started_at: OffsetDateTime) -> AtuinSessionId {
         let native = self.session.as_ref();
@@ -178,11 +164,8 @@ impl HarnessSession {
     }
 }
 
-/// When an opencode session id was created, near `started`. opencode's session ids start with
-/// `ses_` then 12 hex digits: the bitwise inverse (so newer sorts first) of the low 48 bits of
-/// `millis * 0x1000 + counter`, which keeps only the low 36 bits of the millis. The rest come
-/// from `started`, picking the time closest to it, so machines agree unless their `started_at`
-/// differs by over a year.
+/// opencode's `ses_` ids hold the inverted low 48 bits of `millis * 0x1000 + counter`, so only
+/// the time's low 36 bits survive; the rest come from the match nearest `started`.
 fn opencode_millis(id: &str, started: i64) -> Option<i64> {
     const WRAP: i64 = 1 << 36;
 
@@ -192,10 +175,8 @@ fn opencode_millis(id: &str, started: i64) -> Option<i64> {
     [near - WRAP, near, near + WRAP].into_iter().min_by_key(|t| (t - started).abs())
 }
 
-/// Records store these fields by position (see [`AiSessionRecord::VERSION`]): adding, removing or
-/// reordering one needs a new record version.
-///
-/// [`AiSessionRecord::VERSION`]: super::AiSessionRecord::VERSION
+/// Records encode these fields by position: adding, removing or reordering one needs a new
+/// [record version](super::AiSessionRecord::VERSION).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypedBuilder)]
 pub struct Message {
     pub id: RecordId,
@@ -249,10 +230,7 @@ pub struct Message {
     #[builder(default)]
     #[serde(default)]
     pub turn_id: Option<String>,
-    /// The session's [atuin id](AtuinSessionId), as capture fixed it: every row carries it, so a
-    /// host takes it from whichever row it gets first. `None` until capture fixes it, just before
-    /// storing the row, and in records written before rows carried it (v0), which stand for the
-    /// id [derived](HarnessSession::atuin_id) from their own time.
+    /// `None` until capture sets it, and in v0 records.
     #[builder(default)]
     #[serde(default)]
     pub atuin_id: Option<AtuinSessionId>,
@@ -368,7 +346,6 @@ pub struct Session {
     /// what roots-only queries order by. Only set by roots-only queries.
     #[builder(default)]
     pub group_updated_at: Option<OffsetDateTime>,
-    /// Atuin's id for this session, as its rows carry it ([`Message::atuin_id`]).
     #[builder(default)]
     pub atuin_id: AtuinSessionId,
 }
@@ -590,15 +567,13 @@ mod tests {
             .build()
     }
 
-    /// A v1 body is positional, so this pins its layout: reordering, adding or removing a
-    /// [`Message`] field fails here, and needs a new record version.
+    /// Changing `Message`'s fields breaks v1 records: bump the record version instead.
     #[rstest]
     fn the_v1_layout_is_pinned() {
         let record = AiSessionRecord::Message(record_message()).serialize();
         assert_eq!(hex(&record), V1_LAYOUT);
     }
 
-    /// A v0 body named its fields and had no `atuin_id`, which reads as absent.
     #[rstest]
     fn a_v0_record_still_decodes() {
         #[derive(Serialize)]
@@ -634,7 +609,6 @@ mod tests {
         });
     }
 
-    /// A version this build does not know is refused, not misread, so the record is held.
     #[rstest]
     fn an_unknown_version_is_refused() {
         let record = AiSessionRecord::Message(record_message()).serialize();
@@ -646,7 +620,6 @@ mod tests {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    /// The kind byte, then an array of `Message`'s 19 serialized fields in order.
     const V1_LAYOUT: &str = "00dc0013c4100000000000000000000000000000000192aa436c61756465436f6465a173a178\
                              c0c0c099cd07b20100000000000000a4557365729181a454657874a26869c0c0c0c0c0c0c0\
                              c0a174c41000000000000000000000000000000002";
@@ -833,7 +806,7 @@ mod tests {
         });
     }
 
-    /// opencode's own session id, and the time it was created (from its export).
+    /// From a real opencode export.
     const OPENCODE: (&str, i64) = ("ses_f2b668796ffe7eBzqVGu7k59OB", 1_790_273_222_761);
 
     fn session(harness: HarnessKind, id: &str) -> HarnessSession {
@@ -892,8 +865,6 @@ mod tests {
         assert_eq!(Uuid::from(id).to_string(), native);
     }
 
-    /// Whatever a native id is, the atuin id is a UUIDv7: one that only looks like a v7 (another
-    /// variant) is not reused.
     #[rstest]
     fn any_native_id_gives_a_v7() {
         proptest!(|(native in any::<u128>(), harness in 0u8..6)| {

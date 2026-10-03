@@ -349,7 +349,7 @@ impl TryFrom<Session> for DomainSession {
         let handle: DomainHarnessSession =
             value.handle.ok_or(ParseError::Missing("handle"))?.try_into()?;
         let started_at = at(value.started_at, "started_at")?;
-        // A daemon from before the field sends none: derive it, as that daemon's sidecar would.
+        // Older daemons don't send it.
         let atuin_id = match value.atuin_id {
             Some(id) => uuid::Uuid::from_slice(&id.value)?.into(),
             None => handle.atuin_id(started_at),

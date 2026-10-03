@@ -182,8 +182,7 @@ impl Sink {
         if self.sidecar.contains_message(&msg.session, &msg.source_id).await? {
             return Ok(Appended::Duplicate);
         }
-        // Under the locks, the sidecar holds every row stored so far, so each row of a session
-        // gets the id the first one did.
+        // Under the locks the sidecar holds every local row, so this sees the session's id.
         msg.atuin_id = Some(match self.sidecar.get_session(&msg.session).await? {
             Some(session) => session.atuin_id,
             None => AtuinSessionId::mint(msg.timestamp),

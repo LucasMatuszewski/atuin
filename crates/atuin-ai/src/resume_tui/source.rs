@@ -80,7 +80,6 @@ impl Snippet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
     pub handle: HarnessSession,
-    /// Atuin's id for the session ([`atuin_client::ai_session::Session::atuin_id`]).
     pub atuin_id: AtuinSessionId,
     /// The session this one was forked or spawned from.
     pub parent: Option<HarnessSession>,

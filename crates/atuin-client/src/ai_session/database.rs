@@ -483,8 +483,7 @@ impl AiSessionDatabase {
         self.atuin_id_migrated().await
     }
 
-    /// Give each session stored before the `atuin_id` migration the id derived from its start
-    /// ([`HarnessSession::atuin_id`]), as [`Self::append`] would have.
+    /// Derive ids for sessions stored before the `atuin_id` migration.
     async fn atuin_id_migrated(&self) -> Result<(), DbError> {
         let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let unset: Vec<(i64, i64, String, i64)> = db::query_as(
@@ -617,9 +616,8 @@ impl AiSessionDatabase {
         let cwd = msg.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
         let host = msg.host.map(Self::host_repr);
 
-        // A row from a record that predates the id stands for the id derived from its own time.
-        // The earliest row's is the smallest, so the session settles on the id derived from its
-        // start, as a row carrying an id fixed by capture would have it.
+        // v0 rows carry no id. The earliest row's derived id is the smallest, so MIN settles on
+        // the one from the session's start.
         let atuin_id = msg.atuin_id.unwrap_or_else(|| msg.session.atuin_id(msg.timestamp));
         let atuin_id = atuin_id.as_bytes().as_slice();
         let before = Self::session_key(&mut tx, harness, session_id).await?;
@@ -688,8 +686,7 @@ impl AiSessionDatabase {
             if let Some(host) = &host {
                 Self::backfill_host(&mut tx, session, source_id, host).await?;
             }
-            // Another host's copy of a row may carry another id (both captured the session before
-            // either synced): every host settles on the smaller.
+            // Another host may have captured this row under another id.
             db::query("UPDATE sessions SET atuin_id = MIN(atuin_id, ?) WHERE id = ?")
                 .bind(atuin_id)
                 .bind(session)
@@ -2488,7 +2485,6 @@ impl AiSessionDatabase {
         i64::try_from(ts.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
     }
 
-    /// A session's stored atuin id, which every stored session has.
     fn atuin_id_from_repr(bytes: Option<&[u8]>) -> Result<AtuinSessionId, DbError> {
         let id = bytes.and_then(|b| Uuid::from_slice(b).ok()).ok_or(DbError::InvalidAtuinId)?;
         Ok(id.into())
@@ -5394,7 +5390,7 @@ mod tests {
     async fn an_atuin_id_or_its_prefix_finds_a_session(#[case] len: usize, #[case] found: usize) {
         let db = AiSessionDatabase::in_memory().await.unwrap();
         let wanted = handle(HarnessKind::ClaudeCode, "wanted");
-        // Both start in the same second, so their ids share the timestamp.
+        // Same start, so the ids share their timestamp digits.
         let started = OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap();
         for session in [&wanted, &handle(HarnessKind::Pi, "other")] {
             let mut msg = message_in(session, 1_790_000_000, "words");
@@ -5408,8 +5404,6 @@ mod tests {
         assert!(sessions.iter().any(|s| s.handle == wanted));
     }
 
-    /// One session captured on two hosts before either synced carries two ids; every host keeps
-    /// the smaller, whichever order the rows arrive in.
     #[rstest]
     #[tokio::test]
     async fn rows_disagreeing_on_the_id_settle_on_the_smaller(
@@ -5433,8 +5427,6 @@ mod tests {
         );
     }
 
-    /// A row from a record that predates the id stands for the id derived from its own time,
-    /// so a session settles on the smallest id any of its rows stands for, in any order.
     #[rstest]
     #[tokio::test]
     async fn rows_without_the_id_stand_for_a_derived_one(#[values(false, true)] fixed_first: bool) {
@@ -5465,8 +5457,6 @@ mod tests {
         );
     }
 
-    /// Two hosts that captured one session before either synced hold the same rows under two ids:
-    /// a row already stored still settles the session on the smaller.
     #[rstest]
     #[tokio::test]
     async fn a_duplicate_row_settles_on_the_smaller_id() {
@@ -5485,7 +5475,6 @@ mod tests {
         );
     }
 
-    /// Sessions stored before the column existed get the id derived from their start.
     #[rstest]
     #[tokio::test]
     async fn migrating_derives_the_ids_of_stored_sessions() {
