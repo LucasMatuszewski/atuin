@@ -26,6 +26,7 @@ use atuin_client::theme::ThemeManager;
 use atuin_common::string::EscapeNonPrintablePosixExt as _;
 use clap::Args;
 use eyre::{Result, bail};
+use uuid::Uuid;
 
 use super::session::one_line;
 use crate::resume_tui::resumer::{HarnessResumer, Resume, shell_line};
@@ -123,8 +124,13 @@ async fn direct_match(source: &dyn SessionSource, query: &str) -> Result<Option<
         return Ok(None);
     }
     let mut found = source.find_by_id(query).await?;
-    let exact: Vec<usize> =
-        (0..found.len()).filter(|&i| found[i].handle.session.as_ref() == query).collect();
+    let uuid = Uuid::parse_str(query).ok();
+    let exact: Vec<usize> = (0..found.len())
+        .filter(|&i| {
+            let row = &found[i];
+            row.handle.session.as_ref() == query || uuid == Some(row.uuid)
+        })
+        .collect();
     if let [exact] = exact.as_slice() {
         return Ok(Some(found.swap_remove(*exact)));
     }

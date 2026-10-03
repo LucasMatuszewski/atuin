@@ -19,6 +19,7 @@ use sqlx::SqliteConnection;
 use sqlx::migrate::MigrateError;
 use time::OffsetDateTime;
 use tracing::warn;
+use uuid::Uuid;
 
 use super::{
     HarnessKind, HarnessSession, MatchedSession, Message, NativeSessionId, PreviewParts,
@@ -35,7 +36,7 @@ const SNIPPET_TOKENS: usize = 32;
 
 /// The newest migration this build knows: [`AiSessionDatabase::open_read_only`] reads only a
 /// sidecar at exactly this version.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// How much more a title match weighs than a body match in bm25.
 const TITLE_WEIGHT: f64 = 5.0;
@@ -59,20 +60,21 @@ macro_rules! session_columns {
          s.model, s.started_at, s.updated_at, s.message_count, s.usage_input, s.usage_output, \
          s.usage_cache_read, s.usage_cache_write, s.usage_reasoning, s.title, s.title_source, \
          s.preview, s.last_reply, s.parent_kind, s.host_id, s.root_harness, s.root_session_id, \
-         s.copy_of_session_id"
+         s.copy_of_session_id, s.uuid"
     };
 }
 
-/// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent kind is
-/// its session's: rows do not store one.
+/// The `messages` columns [`MessageRow`] reads, from a table aliased `m`. A row's parent kind and
+/// atuin id are its session's: rows do not store them.
 macro_rules! message_columns {
     () => {
         "m.id, m.harness, (SELECT session_id FROM sessions WHERE id = m.session) AS session_id, \
-         (SELECT parent_kind FROM sessions WHERE id = m.session) AS parent_kind, m.source_id, \
-         m.parent_harness, m.parent_session_id, m.parent_source_id, m.timestamp, m.role, \
-         m.content, m.content_z, m.cwd, m.git_branch, m.model, m.usage_input, m.usage_output, \
-         m.usage_cache_read, m.usage_cache_write, m.usage_reasoning, m.stop_reason, \
-         m.usage_present, m.turn_id, m.title_change, m.host_id"
+         (SELECT parent_kind FROM sessions WHERE id = m.session) AS parent_kind, (SELECT uuid FROM \
+         sessions WHERE id = m.session) AS session_uuid, m.source_id, m.parent_harness, \
+         m.parent_session_id, m.parent_source_id, m.timestamp, m.role, m.content, m.content_z, \
+         m.cwd, m.git_branch, m.model, m.usage_input, m.usage_output, m.usage_cache_read, \
+         m.usage_cache_write, m.usage_reasoning, m.stop_reason, m.usage_present, m.turn_id, \
+         m.title_change, m.host_id"
     };
 }
 
@@ -177,6 +179,8 @@ pub enum DbError {
     InvalidContentEncoding,
     #[error("stored ai-session record id is not a valid uuid")]
     InvalidRecordId,
+    #[error("stored ai-session session uuid is missing or not a valid uuid")]
+    InvalidSessionUuid,
     /// No daemon has created the sidecar yet.
     #[error(
         "the AI session database has not been created yet: start the atuin daemon (`atuin daemon \
@@ -249,6 +253,7 @@ struct SessionRow {
     root_harness: Option<i64>,
     root_session_id: Option<String>,
     copy_of_session_id: Option<String>,
+    uuid: Option<String>,
     child_count: i64,
     group_updated_at: Option<i64>,
 }
@@ -262,6 +267,7 @@ struct MessageRow {
     parent_harness: Option<i64>,
     parent_session_id: Option<String>,
     parent_kind: Option<i64>,
+    session_uuid: Option<String>,
     parent_source_id: Option<String>,
     timestamp: i64,
     role: String,
@@ -586,6 +592,7 @@ impl AiSessionDatabase {
         let cwd = msg.cwd.as_ref().map(|p| p.to_string_lossy().into_owned());
         let host = msg.host.map(Self::host_repr);
 
+        let uuid = msg.session_uuid.as_simple().to_string();
         let before = Self::session_key(&mut tx, harness, session_id).await?;
 
         // Messages reference their session by id, so it has to exist first. The upsert below
@@ -593,13 +600,14 @@ impl AiSessionDatabase {
         // A new session starts as its own root; regroup() below places it.
         db::query(
             "INSERT INTO sessions (harness, session_id, started_at, updated_at, root_harness,
-                root_session_id)
-            VALUES (?1, ?2, ?3, ?3, ?1, ?2)
+                root_session_id, uuid)
+            VALUES (?1, ?2, ?3, ?3, ?1, ?2, ?4)
             ON CONFLICT(harness, session_id) DO NOTHING",
         )
         .bind(harness)
         .bind(session_id)
         .bind(timestamp)
+        .bind(&uuid)
         .execute(&mut *tx)
         .await?;
         let session: i64 =
@@ -678,10 +686,11 @@ impl AiSessionDatabase {
             "INSERT INTO sessions (
                 harness, session_id, parent_harness, parent_session_id, cwd, git_branch, model,
                 started_at, updated_at, message_count, title, title_source, preview, last_reply,
-                last_reply_at, parent_kind, host_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                last_reply_at, parent_kind, host_id, uuid
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(harness, session_id) DO UPDATE SET
                 host_id = COALESCE(sessions.host_id, excluded.host_id),
+                uuid = MIN(sessions.uuid, excluded.uuid),
                 parent_harness = COALESCE(excluded.parent_harness, sessions.parent_harness),
                 parent_session_id = COALESCE(excluded.parent_session_id, \
              sessions.parent_session_id),
@@ -719,6 +728,7 @@ impl AiSessionDatabase {
         .bind(last_reply.as_ref().map(|_| timestamp))
         .bind(msg.parent.as_ref().and(msg.parent_kind).map(Self::parent_kind_repr))
         .bind(host.as_deref())
+        .bind(&uuid)
         .execute(&mut *tx)
         .await?;
 
@@ -988,30 +998,64 @@ impl AiSessionDatabase {
         self.recent_sessions(filter, 0).await
     }
 
-    /// Every session whose id starts with `prefix`, across harnesses, newest first (to find a
-    /// session by an abbreviated id). Wildcards mean nothing here: the prefix is a byte range,
-    /// not a pattern.
+    /// Every session whose id or [atuin id](HarnessSession::uuid) starts with `prefix`, across
+    /// harnesses, newest first (to find a session by an abbreviated id). Wildcards mean nothing
+    /// here: the prefix is a byte range, not a pattern.
     pub async fn sessions_with_id_prefix(&self, prefix: &str) -> Result<Vec<Session>, DbError> {
         // Text compares by its UTF-8 bytes, which order as the code points do: the ids starting
-        // with `prefix` are those at or past it and before its successor.
-        let upper = prefix_successor(prefix);
-        let upper_clause = if upper.is_some() {
-            " AND s.session_id < ?"
-        } else {
-            ""
-        };
+        // with `prefix` are those at or past it and before its successor. The atuin id is stored
+        // as simple hex, so its prefix may be written hyphenated or in capitals.
+        let uuid_prefix = prefix.replace('-', "").to_ascii_lowercase();
+        let mut clauses = Vec::new();
+        let mut binds = Vec::new();
+        for (column, prefix) in [("s.session_id", prefix.to_owned()), ("s.uuid", uuid_prefix)] {
+            let upper = prefix_successor(&prefix);
+            clauses.push(if upper.is_some() {
+                format!("({column} >= ? AND {column} < ?)")
+            } else {
+                format!("{column} >= ?")
+            });
+            binds.push(prefix);
+            binds.extend(upper);
+        }
+
         let sql = format!(
-            "SELECT {}, {} FROM sessions s WHERE s.session_id >= ?{upper_clause} ORDER BY \
-             s.updated_at DESC, s.session_id",
+            "SELECT {}, {} FROM sessions s WHERE {} ORDER BY s.updated_at DESC, s.session_id",
             session_columns!(),
             no_group_columns!(),
+            clauses.join(" OR "),
         );
-        let mut query = db::query_as::<_, SessionRow>(sqlx::AssertSqlSafe(sql)).bind(prefix);
-        if let Some(upper) = upper {
-            query = query.bind(upper);
+        let mut query = db::query_as::<_, SessionRow>(sqlx::AssertSqlSafe(sql));
+        for bind in binds {
+            query = query.bind(bind);
         }
         let rows: Vec<SessionRow> = query.fetch_all(self.db.pool()).await?;
         rows.into_iter().map(Self::session_from_row).collect()
+    }
+
+    /// The atuin id capture fixes on a row of `session` at `timestamp` (see
+    /// [`Message::session_uuid`]): the one its stored rows carry, else derived with this row as
+    /// its first.
+    pub async fn session_uuid(
+        &self,
+        session: &HarnessSession,
+        timestamp: OffsetDateTime,
+    ) -> Result<Uuid, DbError> {
+        let stored: Option<(i64, Option<String>)> = db::query_as(
+            "SELECT started_at, uuid FROM sessions WHERE harness = ? AND session_id = ?",
+        )
+        .bind(session.harness as i64)
+        .bind(session.session.as_ref())
+        .fetch_optional(self.db.pool())
+        .await?;
+        match stored {
+            None => Ok(session.uuid(timestamp)),
+            Some((_, Some(uuid))) => {
+                Uuid::parse_str(&uuid).map_err(|_| DbError::InvalidSessionUuid)
+            }
+            // Projected before rows carried the id (a development build's sidecar).
+            Some((started_at, None)) => Ok(session.uuid(Self::time_from_millis(started_at)?)),
+        }
     }
 
     /// The sessions grouped under the root `root` (not the root itself), newest first.
@@ -1430,12 +1474,12 @@ impl AiSessionDatabase {
             let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
             let rows: Vec<ReindexRow> = db::query_as::<_, ReindexRow>(
                 "SELECT m.rowid AS rowid, m.id, m.harness, s.session_id, m.source_id, \
-                 m.parent_harness, m.parent_session_id, s.parent_kind, m.parent_source_id, \
-                 m.timestamp, m.role, m.content, m.content_z, m.cwd, m.git_branch, m.model, \
-                 m.usage_input, m.usage_output, m.usage_cache_read, m.usage_cache_write, \
-                 m.usage_reasoning, m.stop_reason, m.usage_present, m.turn_id, m.title_change, \
-                 m.host_id, s.title AS session_title FROM messages m JOIN sessions s ON s.id = \
-                 m.session WHERE m.rowid > ? ORDER BY m.rowid LIMIT ?",
+                 m.parent_harness, m.parent_session_id, s.parent_kind, s.uuid AS session_uuid, \
+                 m.parent_source_id, m.timestamp, m.role, m.content, m.content_z, m.cwd, \
+                 m.git_branch, m.model, m.usage_input, m.usage_output, m.usage_cache_read, \
+                 m.usage_cache_write, m.usage_reasoning, m.stop_reason, m.usage_present, \
+                 m.turn_id, m.title_change, m.host_id, s.title AS session_title FROM messages m \
+                 JOIN sessions s ON s.id = m.session WHERE m.rowid > ? ORDER BY m.rowid LIMIT ?",
             )
             .bind(watermark)
             .bind(REINDEX_CHUNK)
@@ -2513,6 +2557,13 @@ impl AiSessionDatabase {
                 row.title_change.as_deref().and_then(|json| serde_json::from_str(json).ok()),
             )
             .host(Self::host_from_repr(row.host_id))
+            // Nil in a development build's sidecar, projected before rows carried the id.
+            .session_uuid(
+                row.session_uuid
+                    .as_deref()
+                    .and_then(|u| Uuid::parse_str(u).ok())
+                    .unwrap_or_default(),
+            )
             .build())
     }
 
@@ -2591,17 +2642,24 @@ impl AiSessionDatabase {
             harness,
             session: NativeSessionId::from(session),
         });
+        let handle = HarnessSession {
+            harness,
+            session: NativeSessionId::from(row.session_id),
+        };
+        let started_at = Self::time_from_millis(row.started_at)?;
+        let uuid = match row.uuid.as_deref() {
+            Some(uuid) => Uuid::parse_str(uuid).map_err(|_| DbError::InvalidSessionUuid)?,
+            // Projected before rows carried the id (a development build's sidecar).
+            None => handle.uuid(started_at),
+        };
 
         Ok(Session::builder()
-            .handle(HarnessSession {
-                harness,
-                session: NativeSessionId::from(row.session_id),
-            })
+            .handle(handle)
             .parent(parent)
             .cwd(row.cwd.map(PathBuf::from))
             .git_branch(row.git_branch)
             .model(row.model)
-            .started_at(Self::time_from_millis(row.started_at)?)
+            .started_at(started_at)
             .updated_at(Self::time_from_millis(row.updated_at)?)
             .message_count(u64::try_from(row.message_count).unwrap_or(0))
             .usage(Usage {
@@ -2621,6 +2679,7 @@ impl AiSessionDatabase {
             .copy_of(copy_of)
             .child_count(u64::try_from(row.child_count).unwrap_or(0))
             .group_updated_at(group_updated_at)
+            .uuid(uuid)
             .build())
     }
 }
@@ -2831,7 +2890,7 @@ mod tests {
 
     use super::{
         AiSessionDatabase, Appended, COMPRESS_THRESHOLD, DbError, QueryTerms, SCHEMA_VERSION,
-        TitleSource, prefix_successor,
+        TitleSource, Uuid, prefix_successor,
     };
     use crate::ai_session::{
         HarnessKind, HarnessSession, Message, NativeSessionId, SearchTerms, Session, SessionFilter,
@@ -2902,6 +2961,8 @@ mod tests {
             include_str!("migrations/0004_parent_kind.sql"),
             include_str!("migrations/0005_sessions_updated_at.sql"),
             include_str!("migrations/0006_incremental_sidecar.sql"),
+            include_str!("migrations/0007_session_scoped_calls.sql"),
+            include_str!("migrations/0008_session_uuid.sql"),
         ] {
             sqlx::raw_sql(migration).execute(pool).await.unwrap();
         }
@@ -5318,6 +5379,50 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, expected);
+    }
+
+    #[rstest]
+    #[case::whole(36, 1)]
+    #[case::past_the_timestamp(20, 1)]
+    #[case::only_the_timestamp(13, 2)]
+    #[tokio::test]
+    async fn an_atuin_id_or_its_prefix_finds_a_session(#[case] len: usize, #[case] found: usize) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let wanted = handle(HarnessKind::ClaudeCode, "wanted");
+        // Both start in the same second, so their ids share the timestamp.
+        let started = OffsetDateTime::from_unix_timestamp(1_790_000_000).unwrap();
+        for session in [&wanted, &handle(HarnessKind::Pi, "other")] {
+            let mut msg = message_in(session, 1_790_000_000, "words");
+            msg.session_uuid = session.uuid(started);
+            db.append(&msg).await.unwrap();
+        }
+
+        let id = wanted.uuid(started);
+        let sessions = db.sessions_with_id_prefix(&id.to_string()[..len]).await.unwrap();
+        assert_eq!(sessions.len(), found);
+        assert!(sessions.iter().any(|s| s.handle == wanted));
+    }
+
+    /// One session captured on two hosts before either synced carries two ids; every host keeps
+    /// the smaller, whichever order the rows arrive in.
+    #[rstest]
+    #[tokio::test]
+    async fn rows_disagreeing_on_the_id_settle_on_the_smaller(
+        #[values(false, true)] reversed: bool,
+    ) {
+        let db = AiSessionDatabase::in_memory().await.unwrap();
+        let session = sample_handle();
+        let mut rows = [message_in(&session, 0, "one"), message_in(&session, 1, "two")];
+        rows[0].session_uuid = Uuid::from_u128(2);
+        rows[1].session_uuid = Uuid::from_u128(1);
+        if reversed {
+            rows.reverse();
+        }
+        for row in &rows {
+            db.append(row).await.unwrap();
+        }
+
+        assert_eq!(db.get_session(&session).await.unwrap().unwrap().uuid, Uuid::from_u128(1));
     }
 
     #[rstest]

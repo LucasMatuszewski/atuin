@@ -172,7 +172,7 @@ impl Sink {
     async fn append_locked(
         self,
         (mut pending, local): CaptureLocks,
-        msg: Message,
+        mut msg: Message,
     ) -> Result<Appended, AppendError> {
         self.repair(&mut pending).await?;
         // Dedup gate: if this logical message is already projected it is already in the record
@@ -181,6 +181,9 @@ impl Sink {
         if self.sidecar.contains_message(&msg.session, &msg.source_id).await? {
             return Ok(Appended::Duplicate);
         }
+        // Under the locks, the sidecar holds every row stored so far, so each row of a session
+        // gets the id the first one did.
+        msg.session_uuid = self.sidecar.session_uuid(&msg.session, msg.timestamp).await?;
 
         // Pending from before the push: should the push fail, or this task panic, once the
         // record may be stored, the next capture's repair finds out whether it was, and projects
@@ -676,7 +679,7 @@ mod tests {
         TitleChange, TitleSource, ToolCallId, ToolResult, ToolUse, Usage,
     };
     use atuin_domain::record::{RecordId, RecordTag};
-    use futures::StreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use rstest::rstest;
     use time::OffsetDateTime;
 
@@ -707,6 +710,27 @@ mod tests {
             .role(Role::User)
             .content(vec![Content::Text("hello".to_owned())])
             .build()
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn every_row_of_a_session_carries_its_first_rows_id() {
+        let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let first = sample_message();
+        let mut earlier = sample_message();
+        earlier.id = RecordId(atuin_common::utils::uuid_v7());
+        earlier.source_id = SourceId::from("earlier".to_owned());
+        earlier.timestamp = first.timestamp - time::Duration::hours(1);
+
+        sink.append(first.clone()).await.unwrap();
+        sink.append(earlier).await.unwrap();
+
+        let fixed = first.session.uuid(first.timestamp);
+        let messages: Vec<Message> =
+            sink.sidecar.messages(&first.session).try_collect().await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(messages.iter().all(|m| m.session_uuid == fixed));
+        assert_eq!(sink.sidecar.get_session(&first.session).await.unwrap().unwrap().uuid, fixed);
     }
 
     #[rstest]
@@ -759,8 +783,9 @@ mod tests {
         ];
         sink.append(msg.clone()).await.unwrap();
         sanitize_message(&mut msg);
-        // Capture stamps the local host.
+        // Capture stamps the local host, and the session's id.
         msg.host = Some(sink.records.host_id());
+        msg.session_uuid = msg.session.uuid(msg.timestamp);
         assert_eq!(msg.content.len(), 4);
         assert_eq!(msg.content[3], Content::ReasoningSummary { tokens: None });
         assert_eq!(msg.content[0], Content::Text("AWS_SECRET_ACCESS_KEY=****".to_owned()));

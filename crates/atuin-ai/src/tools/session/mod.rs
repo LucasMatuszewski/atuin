@@ -202,6 +202,7 @@ fn render_session_summary(out: &mut String, index: usize, s: &Session, offset: t
         s.handle.session,
         s.message_count,
     );
+    let _ = writeln!(out, "   atuin id {}", s.uuid);
     let label = label(s);
     if !label.is_empty() {
         let _ = writeln!(out, "   {label}");

@@ -10,6 +10,7 @@ use std::io::{self, IsTerminal, Write};
 
 use atuin_client::ai_session::{
     HarnessKind, HarnessSession, Message, SearchTerms, Session, SessionFilter, SessionMatch,
+    uuid_has_prefix,
 };
 use atuin_client::settings::Settings;
 use atuin_common::harnesstools::session::model::reasoning_label;
@@ -604,8 +605,9 @@ pub fn select_session(
     }
 
     // `list` prints ids truncated to 12 chars, so accept a unique id prefix as well as a full id.
-    let mut matches =
-        sessions.into_iter().filter(|s| s.handle.session.as_ref().starts_with(selector));
+    let mut matches = sessions.into_iter().filter(|s| {
+        s.handle.session.as_ref().starts_with(selector) || uuid_has_prefix(s.uuid, selector)
+    });
     let first = matches.next().ok_or_else(|| SelectError::NotFound(selector.to_owned()))?;
     if matches.next().is_some() {
         return Err(SelectError::Ambiguous(selector.to_owned()));
@@ -617,6 +619,7 @@ pub fn select_session(
 
 fn write_session_header(out: &mut dyn Write, s: &Session) -> io::Result<()> {
     writeln!(out, "session   {}", sanitize(s.handle.session.as_ref()))?;
+    writeln!(out, "atuin id  {}", s.uuid)?;
     writeln!(out, "harness   {}", harness_name(s.handle.harness))?;
     if let Some(title) = &s.title {
         writeln!(out, "title     {}", sanitize(title))?;
@@ -1256,6 +1259,7 @@ mod tests {
     fn session(harness: HarnessKind, id: &str) -> Session {
         Session::builder()
             .handle(handle(harness, id))
+            .uuid(handle(harness, id).uuid(OffsetDateTime::UNIX_EPOCH))
             .started_at(OffsetDateTime::UNIX_EPOCH)
             .updated_at(OffsetDateTime::UNIX_EPOCH)
             .usage(Usage::default())
@@ -1315,6 +1319,17 @@ mod tests {
         ];
         let selected = select_session(sessions, "abcdef012345").unwrap();
         assert_eq!(selected, handle(HarnessKind::Codex, "abcdef0123456789"));
+    }
+
+    #[rstest]
+    #[case::whole(36)]
+    #[case::past_the_timestamp(20)]
+    fn the_atuin_id_resolves_a_session(#[case] len: usize) {
+        let sessions =
+            vec![session(HarnessKind::Codex, "aaa"), session(HarnessKind::ClaudeCode, "bbb")];
+        let id = sessions[1].uuid.to_string();
+        let selected = select_session(sessions, &id[..len]).unwrap();
+        assert_eq!(selected, handle(HarnessKind::ClaudeCode, "bbb"));
     }
 
     #[rstest]

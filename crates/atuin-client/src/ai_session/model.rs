@@ -11,6 +11,7 @@ use derive_more::{AsRef, Display, From, Into};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use typed_builder::TypedBuilder;
+use uuid::{Builder, Uuid};
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -63,6 +64,65 @@ pub struct SourceId(String);
 pub struct HarnessSession {
     pub harness: HarnessKind,
     pub session: NativeSessionId,
+}
+
+impl HarnessSession {
+    /// Atuin's own id for this session, a UUIDv7, derived from the session as it stands when
+    /// capture first stores a row of it, then fixed: every row carries it
+    /// ([`Message::session_uuid`]) and [`Session::uuid`] is read from there. A native id that
+    /// already is a UUIDv7 (Codex's) is the id. Otherwise:
+    ///
+    /// - the timestamp is when the session started: the time an opencode `ses_` id encodes, or
+    ///   else `started_at`, the earliest message stored;
+    /// - the 74 bits after the version and variant are the first bytes of the little-endian
+    ///   xxh3-128 hash of `"{harness repr}:{native id}"`.
+    ///
+    /// Derived again later, the timestamp could differ: a host holding only part of a session
+    /// (another host's rows projected before the first host's) has a later `started_at`. Hence
+    /// the id is fixed rather than derived each time.
+    #[must_use]
+    pub fn uuid(&self, started_at: OffsetDateTime) -> Uuid {
+        let native = self.session.as_ref();
+        if let Ok(id) = Uuid::parse_str(native)
+            && id.get_version_num() == 7
+        {
+            return id;
+        }
+
+        let started = i64::try_from(started_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+        let millis = match self.harness {
+            HarnessKind::Opencode => opencode_millis(native, started),
+            _ => None,
+        }
+        .unwrap_or(started);
+        let hash =
+            xxhash_rust::xxh3::xxh3_128(format!("{}:{native}", self.harness as u8).as_bytes())
+                .to_le_bytes();
+        let mut bits = [0; 10];
+        bits.copy_from_slice(&hash[..10]);
+        Builder::from_unix_timestamp_millis(u64::try_from(millis).unwrap_or(0), &bits).into_uuid()
+    }
+}
+
+/// When an opencode session id was created, near `started`. opencode's session ids start with
+/// `ses_` then 12 hex digits: the bitwise inverse (so newer sorts first) of the low 48 bits of
+/// `millis * 0x1000 + counter`, which keeps only the low 36 bits of the millis. The rest come
+/// from `started`, picking the time closest to it, so machines agree unless their `started_at`
+/// differs by over a year.
+fn opencode_millis(id: &str, started: i64) -> Option<i64> {
+    const WRAP: i64 = 1 << 36;
+
+    let encoded = u64::from_str_radix(id.strip_prefix("ses_")?.get(..12)?, 16).ok()?;
+    let low = i64::try_from((!encoded & 0xffff_ffff_ffff) >> 12).ok()?;
+    let near = started - started.rem_euclid(WRAP) + low;
+    [near - WRAP, near, near + WRAP].into_iter().min_by_key(|t| (t - started).abs())
+}
+
+/// Whether `prefix` starts `id`, written either way: hyphenated or not, in either case.
+#[must_use]
+pub fn uuid_has_prefix(id: Uuid, prefix: &str) -> bool {
+    let prefix = prefix.replace('-', "").to_ascii_lowercase();
+    id.as_simple().to_string().starts_with(&prefix)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypedBuilder)]
@@ -118,6 +178,11 @@ pub struct Message {
     #[builder(default)]
     #[serde(default)]
     pub turn_id: Option<String>,
+    /// The session's [atuin id](HarnessSession::uuid), as capture fixed it: every row carries it,
+    /// so a host takes it from whichever row it gets first rather than deriving its own from the
+    /// rows it has so far. Nil until capture fixes it, just before storing the row.
+    #[builder(default)]
+    pub session_uuid: Uuid,
     /// The host that captured this row. Never part of the record body: the record envelope
     /// already carries it, so a reproject takes it from there and live capture from the local
     /// host. `None` for a row stored before hosts were tracked, until a reproject fills it in.
@@ -230,6 +295,9 @@ pub struct Session {
     /// what roots-only queries order by. Only set by roots-only queries.
     #[builder(default)]
     pub group_updated_at: Option<OffsetDateTime>,
+    /// Atuin's id for this session, as its rows carry it ([`Message::session_uuid`]).
+    #[builder(default)]
+    pub uuid: Uuid,
 }
 
 impl Session {
@@ -515,6 +583,7 @@ mod tests {
             timestamp: OffsetDateTime,
             role: Role,
             content: Vec<Content>,
+            session_uuid: Uuid,
         }
         let written = Written {
             id: RecordId(atuin_common::utils::uuid_v7()),
@@ -527,6 +596,7 @@ mod tests {
             timestamp: OffsetDateTime::UNIX_EPOCH,
             role: Role::User,
             content: vec![],
+            session_uuid: Uuid::nil(),
         };
         let body = rmp_serde::to_vec_named(&written).unwrap();
         let back: Message = rmp_serde::from_slice(&body).unwrap();
@@ -647,5 +717,91 @@ mod tests {
             let back: Message = rmp_serde::from_slice(&bytes).unwrap();
             prop_assert_eq!(m, back);
         });
+    }
+
+    /// opencode's own session id, and the time it was created (from its export).
+    const OPENCODE: (&str, i64) = ("ses_f2b668796ffe7eBzqVGu7k59OB", 1_790_273_222_761);
+
+    fn session(harness: HarnessKind, id: &str) -> HarnessSession {
+        HarnessSession {
+            harness,
+            session: NativeSessionId::from(id.to_owned()),
+        }
+    }
+
+    fn at(millis: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).unwrap()
+    }
+
+    fn millis_of(id: Uuid) -> i64 {
+        i64::try_from(id.as_u128() >> 80).unwrap()
+    }
+
+    #[rstest]
+    #[case::claude(HarnessKind::ClaudeCode, "0b7c2a7e-3f53-4b8e-9f43-6c1f6f0f2a10")]
+    #[case::codex_v4(HarnessKind::Codex, "5e0f2c1a-6a5b-4c3d-8e9f-0a1b2c3d4e5f")]
+    #[case::opencode(HarnessKind::Opencode, OPENCODE.0)]
+    #[case::pi(HarnessKind::Pi, "pi-session")]
+    #[case::copilot(HarnessKind::Copilot, "")]
+    fn the_id_is_a_v7(#[case] harness: HarnessKind, #[case] id: &str) {
+        let id = session(harness, id).uuid(at(1_790_000_000_000));
+        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[rstest]
+    fn the_id_is_stable_and_names_one_session() {
+        let started = at(1_790_000_000_000);
+        let claude = session(HarnessKind::ClaudeCode, "s");
+        assert_eq!(claude.uuid(started), claude.uuid(started));
+        assert_ne!(claude.uuid(started), session(HarnessKind::ClaudeCode, "t").uuid(started));
+        // The same native id in another harness is another session.
+        assert_ne!(claude.uuid(started), session(HarnessKind::Pi, "s").uuid(started));
+    }
+
+    #[rstest]
+    fn a_native_v7_is_the_id() {
+        let native = "01a0d147-e745-7ae2-8000-0123456789ab";
+        let id = session(HarnessKind::Codex, native).uuid(at(0));
+        assert_eq!(id.to_string(), native);
+    }
+
+    #[rstest]
+    fn a_later_start_moves_only_the_timestamp() {
+        let s = session(HarnessKind::ClaudeCode, "s");
+        let (full, partial) = (s.uuid(at(1_000)), s.uuid(at(9_000)));
+        assert_eq!((millis_of(full), millis_of(partial)), (1_000, 9_000));
+        assert_eq!(full.as_u128() << 48, partial.as_u128() << 48);
+    }
+
+    #[rstest]
+    #[case::at_creation(0)]
+    #[case::a_partial_capture(3_600_000)]
+    #[case::clock_skew(-5_000)]
+    #[case::most_of_a_year_off(300 * 86_400_000)]
+    #[case::most_of_a_year_early(-300 * 86_400_000)]
+    fn an_opencode_id_gives_its_own_time(#[case] off_by: i64) {
+        let (native, created) = OPENCODE;
+        let id = session(HarnessKind::Opencode, native).uuid(at(created + off_by));
+        assert_eq!(millis_of(id), created);
+    }
+
+    #[rstest]
+    #[case::not_hex("ses_zzzzzzzzzzzzabc")]
+    #[case::too_short("ses_f2b6")]
+    fn an_opencode_id_without_a_time_uses_the_start(#[case] native: &str) {
+        let id = session(HarnessKind::Opencode, native).uuid(at(1_234));
+        assert_eq!(millis_of(id), 1_234);
+    }
+
+    #[rstest]
+    #[case::hyphenated("01a0d147-e7", true)]
+    #[case::simple("01a0d147e7", true)]
+    #[case::upper("01A0D147-E7", true)]
+    #[case::whole("01a0d147-e745-7ae2-8000-0123456789ab", true)]
+    #[case::other("01a0d148", false)]
+    fn a_prefix_is_either_form(#[case] prefix: &str, #[case] matches: bool) {
+        let id = Uuid::parse_str("01a0d147-e745-7ae2-8000-0123456789ab").unwrap();
+        assert_eq!(uuid_has_prefix(id, prefix), matches);
     }
 }

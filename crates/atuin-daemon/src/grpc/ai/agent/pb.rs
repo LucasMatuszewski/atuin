@@ -295,6 +295,7 @@ impl TryFrom<Message> for DomainMessage {
             session_title_source: None,
             title_change: None,
             turn_id: None,
+            session_uuid: uuid::Uuid::nil(),
             host: host_from_repr(value.host_id)?,
         })
     }
@@ -326,6 +327,7 @@ impl From<DomainSession> for Session {
             root: value.root.map(Into::into),
             copy_of: value.copy_of.map(Into::into),
             child_count: value.child_count,
+            uuid: value.uuid.as_simple().to_string(),
         }
     }
 }
@@ -362,6 +364,7 @@ impl TryFrom<Session> for DomainSession {
             child_count: value.child_count,
             // Not carried on the wire.
             group_updated_at: None,
+            uuid: uuid::Uuid::parse_str(&value.uuid)?,
         })
     }
 }
@@ -538,6 +541,7 @@ mod tests {
                 session_title_source: None,
                 title_change: None,
                 turn_id: None,
+                session_uuid: uuid::Uuid::nil(),
                 host,
             },
         )
@@ -566,12 +570,13 @@ mod tests {
             any::<u64>(),
             prop::option::of(arb_harness_session()),
             arb_parent_kind(),
+            any::<u128>().prop_map(uuid::Uuid::from_u128),
         );
         (handles, summary, grouping).prop_map(
             |(
                 (handle, parent, cwd, git_branch, model),
                 (started_at, updated_at, message_count, usage, title, preview, last_reply),
-                (host, root, child_count, copy_of, parent_kind),
+                (host, root, child_count, copy_of, parent_kind, uuid),
             )| DomainSession {
                 handle,
                 parent,
@@ -592,6 +597,7 @@ mod tests {
                 copy_of,
                 child_count,
                 group_updated_at: None,
+                uuid,
             },
         )
     }
