@@ -1324,7 +1324,7 @@ mod tests {
 
     #[rstest]
     #[case::whole(32)]
-    #[case::past_the_timestamp(13)]
+    #[case::past_the_timestamp(16)]
     fn the_atuin_id_resolves_a_session(#[case] len: usize) {
         let sessions =
             vec![session(HarnessKind::Codex, "aaa"), session(HarnessKind::ClaudeCode, "bbb")];

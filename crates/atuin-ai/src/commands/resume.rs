@@ -443,7 +443,7 @@ mod tests {
 
     #[rstest]
     #[case::whole(32)]
-    #[case::past_the_timestamp(13)]
+    #[case::past_the_timestamp(16)]
     #[tokio::test]
     async fn an_atuin_id_resumes_directly(#[case] len: usize) {
         let source = FakeSource::new();

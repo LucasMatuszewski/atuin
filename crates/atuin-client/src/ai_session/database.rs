@@ -2485,11 +2485,6 @@ impl AiSessionDatabase {
         i64::try_from(ts.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
     }
 
-    fn atuin_id_from_repr(bytes: Option<&[u8]>) -> Result<AtuinSessionId, DbError> {
-        let id = bytes.and_then(|b| Uuid::from_slice(b).ok()).ok_or(DbError::InvalidAtuinId)?;
-        Ok(id.into())
-    }
-
     fn time_from_millis(ms: i64) -> Result<OffsetDateTime, DbError> {
         Ok(OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)?)
     }
@@ -2649,17 +2644,24 @@ impl AiSessionDatabase {
             harness,
             session: NativeSessionId::from(session),
         });
+        let handle = HarnessSession {
+            harness,
+            session: NativeSessionId::from(row.session_id),
+        };
+        let started_at = Self::time_from_millis(row.started_at)?;
+        let atuin_id = match row.atuin_id.as_deref() {
+            Some(bytes) => Uuid::from_slice(bytes).map_err(|_| DbError::InvalidAtuinId)?.into(),
+            // A reader can open the sidecar between the migration and its backfill.
+            None => handle.atuin_id(started_at),
+        };
 
         Ok(Session::builder()
-            .handle(HarnessSession {
-                harness,
-                session: NativeSessionId::from(row.session_id),
-            })
+            .handle(handle)
             .parent(parent)
             .cwd(row.cwd.map(PathBuf::from))
             .git_branch(row.git_branch)
             .model(row.model)
-            .started_at(Self::time_from_millis(row.started_at)?)
+            .started_at(started_at)
             .updated_at(Self::time_from_millis(row.updated_at)?)
             .message_count(u64::try_from(row.message_count).unwrap_or(0))
             .usage(Usage {
@@ -2679,7 +2681,7 @@ impl AiSessionDatabase {
             .copy_of(copy_of)
             .child_count(u64::try_from(row.child_count).unwrap_or(0))
             .group_updated_at(group_updated_at)
-            .atuin_id(Self::atuin_id_from_repr(row.atuin_id.as_deref())?)
+            .atuin_id(atuin_id)
             .build())
     }
 }
@@ -2968,6 +2970,7 @@ mod tests {
         }
 
         let db = AiSessionDatabase::from_sqlite(sqlite);
+        db.atuin_id_migrated().await.unwrap();
         let hits: Vec<SessionMatch> = db
             .search("hello", SearchTerms::Typed, &SessionFilter::default(), 0)
             .try_collect()
@@ -5383,7 +5386,7 @@ mod tests {
 
     #[rstest]
     #[case::whole(32, 1)]
-    #[case::past_the_timestamp(13, 1)]
+    #[case::past_the_timestamp(16, 1)]
     #[case::only_the_timestamp(12, 2)]
     #[case::odd_length(9, 2)]
     #[tokio::test]
@@ -5477,18 +5480,42 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
-    async fn migrating_derives_the_ids_of_stored_sessions() {
-        let db = AiSessionDatabase::in_memory().await.unwrap();
-        let session = sample_handle();
-        db.append(&message_in(&session, 7, "one")).await.unwrap();
-        db::query("UPDATE sessions SET atuin_id = NULL").execute(db.db.pool()).await.unwrap();
+    async fn migrating_to_atuin_ids_derives_them_and_replays_every_record() {
+        let db = sidecar_at(7, &[("s", None)]).await;
+        db::query("INSERT INTO reproject_watermark VALUES ('h', 't', 3, 'r')")
+            .execute(db.db.pool())
+            .await
+            .unwrap();
+        let before = db.projection_generation().await.unwrap();
 
         db.migrate().await.unwrap();
 
-        let started = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(7);
+        let session = handle(HarnessKind::ClaudeCode, "s");
+        let stored: Option<Vec<u8>> = db::query_scalar("SELECT atuin_id FROM sessions")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.as_deref(),
+            Some(session.atuin_id(OffsetDateTime::UNIX_EPOCH).as_bytes().as_slice())
+        );
+        let marks: i64 = db::query_scalar("SELECT count(*) FROM reproject_watermark")
+            .fetch_one(db.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(marks, 0);
+        assert_ne!(db.projection_generation().await.unwrap(), before);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_reader_before_the_backfill_derives_the_id() {
+        let db = sidecar_at(8, &[("s", None)]).await;
+        let session = handle(HarnessKind::ClaudeCode, "s");
+
         assert_eq!(
             db.get_session(&session).await.unwrap().unwrap().atuin_id,
-            session.atuin_id(started)
+            session.atuin_id(OffsetDateTime::UNIX_EPOCH)
         );
     }
 
