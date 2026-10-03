@@ -141,7 +141,7 @@ impl AtuinAiSessionReadToolCall {
 
         let mut out = String::new();
         let _ = writeln!(out, "session  {} [{}]", s.handle.session, harness_name(s.handle.harness));
-        let _ = writeln!(out, "atuin id {}", s.uuid);
+        let _ = writeln!(out, "atuin id {}", s.atuin_id);
         let label = label(s);
         if !label.is_empty() {
             let _ = writeln!(out, "title    {label}");

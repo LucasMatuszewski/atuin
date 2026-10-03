@@ -139,9 +139,10 @@ From the command line, `atuin ai resume <id>` resumes a session directly (an
 id prefix works too), writing it out from sync first when it isn't on this
 machine. `--print` prints the command instead of running it.
 
-The id can be the agent's own, or the session's atuin id, which Inspect shows.
-An atuin id looks like a UUIDv7. It's fixed when atuin first records the
-session, and is the same on every machine. Its first 12 hex digits are when the
+The id can be the agent's own, or the session's atuin id, which Inspect and
+the MCP session tools show. An atuin id is a UUIDv7, written as 32 hex digits
+like a history id. It's fixed when atuin first records the session, and is the
+same for every agent and on every machine. Its first 12 digits are when the
 session started, so a prefix needs more digits than that to name a single
 session.
 

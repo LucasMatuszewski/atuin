@@ -66,27 +66,100 @@ pub struct HarnessSession {
     pub session: NativeSessionId,
 }
 
+/// Atuin's own id for an AI session, the same for every harness and on every host: a UUIDv7
+/// [minted](Self::mint) when a session is first captured, or for a session whose records predate
+/// it, [derived](HarnessSession::atuin_id).
+//
+// Like `HistoryId`, it displays as the simple (hyphen-less) form, and only that form's prefixes
+// name it. The sidecar stores its 16 bytes.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Display,
+    From,
+    Into,
+)]
+#[display("{}", _0.as_simple())]
+#[serde(transparent)]
+pub struct AtuinSessionId(Uuid);
+
+impl AtuinSessionId {
+    /// A new id for a session first captured here: a UUIDv7 at `started_at`, its other bits
+    /// random. Every row then carries it ([`Message::atuin_id`]).
+    #[must_use]
+    pub fn mint(started_at: OffsetDateTime) -> Self {
+        let millis = u64::try_from(started_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
+        Self(Builder::from_unix_timestamp_millis(millis, &rand::random()).into_uuid())
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 16] {
+        self.0.as_bytes()
+    }
+
+    /// The ids starting with `prefix`, as displayed: from the lowest to the highest, inclusive.
+    /// `None` for a prefix that is not hex digits, or is longer than an id. An empty one spans
+    /// every id.
+    #[must_use]
+    pub fn prefix_range(prefix: &str) -> Option<(Self, Self)> {
+        if prefix.len() > 32 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+
+        let bound = |pad: char| {
+            let hex: String = prefix.chars().chain(std::iter::repeat(pad)).take(32).collect();
+            u128::from_str_radix(&hex, 16).ok().map(|n| Self(Uuid::from_u128(n)))
+        };
+        Some((bound('0')?, bound('f')?))
+    }
+
+    /// Whether this id starts with `prefix`, as displayed (see [`Self::prefix_range`]).
+    #[must_use]
+    pub fn has_prefix(&self, prefix: &str) -> bool {
+        Self::prefix_range(prefix).is_some_and(|(low, high)| (low..=high).contains(self))
+    }
+}
+
+impl std::str::FromStr for AtuinSessionId {
+    type Err = uuid::Error;
+
+    /// Either form of a whole id: simple, as displayed, or hyphenated.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(Self(Uuid::parse_str(s)?))
+    }
+}
+
 impl HarnessSession {
-    /// Atuin's own id for this session, a UUIDv7, derived from the session as it stands when
-    /// capture first stores a row of it, then fixed: every row carries it
-    /// ([`Message::session_uuid`]) and [`Session::uuid`] is read from there. A native id that
-    /// already is a UUIDv7 (Codex's) is the id. Otherwise:
+    /// The atuin id of a session whose records predate the id (v0), which carry none: every host
+    /// derives the same one from the session itself. Capture [mints](AtuinSessionId::mint) the
+    /// id of any other session. A UUIDv7. A native id that already is one (Codex's) is the id.
+    /// Otherwise:
     ///
     /// - the timestamp is when the session started: the time an opencode `ses_` id encodes, or
     ///   else `started_at`, the earliest message stored;
     /// - the 74 bits after the version and variant are the first bytes of the little-endian
     ///   xxh3-128 hash of `"{harness repr}:{native id}"`.
     ///
-    /// Derived again later, the timestamp could differ: a host holding only part of a session
-    /// (another host's rows projected before the first host's) has a later `started_at`. Hence
-    /// the id is fixed rather than derived each time.
+    /// Derived from a later row, the timestamp is later, so the id is larger: a session settles
+    /// on the one derived from its earliest row (see the sidecar's `atuin_id` migration).
     #[must_use]
-    pub fn uuid(&self, started_at: OffsetDateTime) -> Uuid {
+    pub fn atuin_id(&self, started_at: OffsetDateTime) -> AtuinSessionId {
         let native = self.session.as_ref();
+
         if let Ok(id) = Uuid::parse_str(native)
-            && id.get_version_num() == 7
+            && id.get_version() == Some(uuid::Version::SortRand)
+            && id.get_variant() == uuid::Variant::RFC4122
         {
-            return id;
+            return AtuinSessionId(id);
         }
 
         let started = i64::try_from(started_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0);
@@ -100,7 +173,8 @@ impl HarnessSession {
                 .to_le_bytes();
         let mut bits = [0; 10];
         bits.copy_from_slice(&hash[..10]);
-        Builder::from_unix_timestamp_millis(u64::try_from(millis).unwrap_or(0), &bits).into_uuid()
+        let millis = u64::try_from(millis).unwrap_or(0);
+        AtuinSessionId(Builder::from_unix_timestamp_millis(millis, &bits).into_uuid())
     }
 }
 
@@ -118,13 +192,10 @@ fn opencode_millis(id: &str, started: i64) -> Option<i64> {
     [near - WRAP, near, near + WRAP].into_iter().min_by_key(|t| (t - started).abs())
 }
 
-/// Whether `prefix` starts `id`, written either way: hyphenated or not, in either case.
-#[must_use]
-pub fn uuid_has_prefix(id: Uuid, prefix: &str) -> bool {
-    let prefix = prefix.replace('-', "").to_ascii_lowercase();
-    id.as_simple().to_string().starts_with(&prefix)
-}
-
+/// Records store these fields by position (see [`AiSessionRecord::VERSION`]): adding, removing or
+/// reordering one needs a new record version.
+///
+/// [`AiSessionRecord::VERSION`]: super::AiSessionRecord::VERSION
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TypedBuilder)]
 pub struct Message {
     pub id: RecordId,
@@ -178,11 +249,13 @@ pub struct Message {
     #[builder(default)]
     #[serde(default)]
     pub turn_id: Option<String>,
-    /// The session's [atuin id](HarnessSession::uuid), as capture fixed it: every row carries it,
-    /// so a host takes it from whichever row it gets first rather than deriving its own from the
-    /// rows it has so far. Nil until capture fixes it, just before storing the row.
+    /// The session's [atuin id](AtuinSessionId), as capture fixed it: every row carries it, so a
+    /// host takes it from whichever row it gets first. `None` until capture fixes it, just before
+    /// storing the row, and in records written before rows carried it (v0), which stand for the
+    /// id [derived](HarnessSession::atuin_id) from their own time.
     #[builder(default)]
-    pub session_uuid: Uuid,
+    #[serde(default)]
+    pub atuin_id: Option<AtuinSessionId>,
     /// The host that captured this row. Never part of the record body: the record envelope
     /// already carries it, so a reproject takes it from there and live capture from the local
     /// host. `None` for a row stored before hosts were tracked, until a reproject fills it in.
@@ -295,9 +368,9 @@ pub struct Session {
     /// what roots-only queries order by. Only set by roots-only queries.
     #[builder(default)]
     pub group_updated_at: Option<OffsetDateTime>,
-    /// Atuin's id for this session, as its rows carry it ([`Message::session_uuid`]).
+    /// Atuin's id for this session, as its rows carry it ([`Message::atuin_id`]).
     #[builder(default)]
-    pub uuid: Uuid,
+    pub atuin_id: AtuinSessionId,
 }
 
 impl Session {
@@ -451,10 +524,12 @@ pub struct MatchedSession {
 
 #[cfg(test)]
 mod tests {
+    use atuin_domain::record::RecordVersion;
     use proptest::prelude::*;
     use rstest::rstest;
 
     use super::*;
+    use crate::ai_session::{AiSessionRecord, DecodeError};
 
     fn arb_content() -> impl Strategy<Value = Content> {
         "[a-zA-Z0-9 ]{0,16}".prop_map(Content::Text)
@@ -499,29 +574,9 @@ mod tests {
 
     /// Records are named-field msgpack, so a host whose build predates a field (here `turn_id`)
     /// still decodes a newer host's records, skipping the field it does not know.
-    #[rstest]
-    fn older_decoder_ignores_a_newer_field() {
-        #[derive(Deserialize)]
-        #[allow(dead_code)]
-        struct OldMessage {
-            id: RecordId,
-            session: HarnessSession,
-            source_id: SourceId,
-            parent: Option<HarnessSession>,
-            parent_source_id: Option<SourceId>,
-            timestamp: OffsetDateTime,
-            role: Role,
-            content: Vec<Content>,
-            cwd: Option<PathBuf>,
-            git_branch: Option<String>,
-            model: Option<String>,
-            usage: Option<Usage>,
-            stop_reason: Option<StopReason>,
-            #[serde(default)]
-            session_title: Option<String>,
-        }
-        let msg = Message::builder()
-            .id(RecordId(atuin_common::utils::uuid_v7()))
+    fn record_message() -> Message {
+        Message::builder()
+            .id(RecordId(Uuid::from_u128(1)))
             .session(HarnessSession {
                 harness: HarnessKind::ClaudeCode,
                 session: NativeSessionId::from("s".to_owned()),
@@ -529,13 +584,72 @@ mod tests {
             .source_id(SourceId::from("x".to_owned()))
             .timestamp(OffsetDateTime::UNIX_EPOCH)
             .role(Role::User)
-            .content(vec![])
-            .turn_id(Some("msg_1".to_owned()))
-            .build();
-        let record = crate::ai_session::AiSessionRecord::Message(msg).serialize();
-        let old = rmp_serde::from_slice::<OldMessage>(&record[1..]);
-        assert!(old.is_ok(), "older host cannot decode: {:?}", old.err());
+            .content(vec![Content::Text("hi".to_owned())])
+            .turn_id(Some("t".to_owned()))
+            .atuin_id(Some(AtuinSessionId::from(Uuid::from_u128(2))))
+            .build()
     }
+
+    /// A v1 body is positional, so this pins its layout: reordering, adding or removing a
+    /// [`Message`] field fails here, and needs a new record version.
+    #[rstest]
+    fn the_v1_layout_is_pinned() {
+        let record = AiSessionRecord::Message(record_message()).serialize();
+        assert_eq!(hex(&record), V1_LAYOUT);
+    }
+
+    /// A v0 body named its fields and had no `atuin_id`, which reads as absent.
+    #[rstest]
+    fn a_v0_record_still_decodes() {
+        #[derive(Serialize)]
+        struct V0<'a> {
+            id: RecordId,
+            session: &'a HarnessSession,
+            source_id: &'a SourceId,
+            timestamp: OffsetDateTime,
+            role: Role,
+            content: &'a [Content],
+            turn_id: Option<&'a str>,
+        }
+        let msg = record_message();
+        let mut record = vec![0];
+        record.extend(
+            rmp_serde::to_vec_named(&V0 {
+                id: msg.id,
+                session: &msg.session,
+                source_id: &msg.source_id,
+                timestamp: msg.timestamp,
+                role: msg.role.clone(),
+                content: &msg.content,
+                turn_id: msg.turn_id.as_deref(),
+            })
+            .unwrap(),
+        );
+
+        let AiSessionRecord::Message(back) =
+            AiSessionRecord::deserialize(&record, &RecordVersion::V0).unwrap();
+        assert_eq!(back, Message {
+            atuin_id: None,
+            ..msg
+        });
+    }
+
+    /// A version this build does not know is refused, not misread, so the record is held.
+    #[rstest]
+    fn an_unknown_version_is_refused() {
+        let record = AiSessionRecord::Message(record_message()).serialize();
+        let err = AiSessionRecord::deserialize(&record, &RecordVersion::V2).unwrap_err();
+        assert!(matches!(err, DecodeError::UnknownVersion(RecordVersion::V2)));
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The kind byte, then an array of `Message`'s 19 serialized fields in order.
+    const V1_LAYOUT: &str = "00dc0013c4100000000000000000000000000000000192aa436c61756465436f6465a173a178\
+                             c0c0c099cd07b20100000000000000a4557365729181a454657874a26869c0c0c0c0c0c0c0\
+                             c0a174c41000000000000000000000000000000002";
 
     fn kinded(kind: Option<ParentKind>) -> Message {
         let session = HarnessSession {
@@ -563,7 +677,8 @@ mod tests {
     fn a_parent_kind_round_trips(#[case] kind: Option<ParentKind>) {
         let record = crate::ai_session::AiSessionRecord::Message(kinded(kind)).serialize();
         let crate::ai_session::AiSessionRecord::Message(back) =
-            crate::ai_session::AiSessionRecord::deserialize(&record).unwrap();
+            crate::ai_session::AiSessionRecord::deserialize(&record, &AiSessionRecord::VERSION)
+                .unwrap();
         assert_eq!(back.parent_kind, kind);
     }
 
@@ -583,7 +698,6 @@ mod tests {
             timestamp: OffsetDateTime,
             role: Role,
             content: Vec<Content>,
-            session_uuid: Uuid,
         }
         let written = Written {
             id: RecordId(atuin_common::utils::uuid_v7()),
@@ -596,12 +710,12 @@ mod tests {
             timestamp: OffsetDateTime::UNIX_EPOCH,
             role: Role::User,
             content: vec![],
-            session_uuid: Uuid::nil(),
         };
         let body = rmp_serde::to_vec_named(&written).unwrap();
         let back: Message = rmp_serde::from_slice(&body).unwrap();
         assert_eq!(back.parent_kind, None);
         assert_eq!(back.source_id, written.source_id);
+        assert_eq!(back.atuin_id, None);
     }
 
     /// Without a recorded kind (records from before capture recorded one), the kind is told from
@@ -733,8 +847,8 @@ mod tests {
         OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).unwrap()
     }
 
-    fn millis_of(id: Uuid) -> i64 {
-        i64::try_from(id.as_u128() >> 80).unwrap()
+    fn millis_of(id: AtuinSessionId) -> i64 {
+        i64::try_from(Uuid::from(id).as_u128() >> 80).unwrap()
     }
 
     #[rstest]
@@ -744,34 +858,66 @@ mod tests {
     #[case::pi(HarnessKind::Pi, "pi-session")]
     #[case::copilot(HarnessKind::Copilot, "")]
     fn the_id_is_a_v7(#[case] harness: HarnessKind, #[case] id: &str) {
-        let id = session(harness, id).uuid(at(1_790_000_000_000));
-        assert_eq!(id.get_version(), Some(uuid::Version::SortRand));
-        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        let id = session(harness, id).atuin_id(at(1_790_000_000_000));
+        assert_eq!(Uuid::from(id).get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(Uuid::from(id).get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[rstest]
+    fn a_minted_id_is_a_fresh_v7_at_the_start() {
+        let (a, b) = (AtuinSessionId::mint(at(1_234)), AtuinSessionId::mint(at(1_234)));
+        assert_ne!(a, b);
+        assert_eq!(millis_of(a), 1_234);
+        assert_eq!(Uuid::from(a).get_version(), Some(uuid::Version::SortRand));
+        assert_eq!(Uuid::from(a).get_variant(), uuid::Variant::RFC4122);
     }
 
     #[rstest]
     fn the_id_is_stable_and_names_one_session() {
         let started = at(1_790_000_000_000);
         let claude = session(HarnessKind::ClaudeCode, "s");
-        assert_eq!(claude.uuid(started), claude.uuid(started));
-        assert_ne!(claude.uuid(started), session(HarnessKind::ClaudeCode, "t").uuid(started));
+        assert_eq!(claude.atuin_id(started), claude.atuin_id(started));
+        assert_ne!(
+            claude.atuin_id(started),
+            session(HarnessKind::ClaudeCode, "t").atuin_id(started)
+        );
         // The same native id in another harness is another session.
-        assert_ne!(claude.uuid(started), session(HarnessKind::Pi, "s").uuid(started));
+        assert_ne!(claude.atuin_id(started), session(HarnessKind::Pi, "s").atuin_id(started));
     }
 
     #[rstest]
     fn a_native_v7_is_the_id() {
         let native = "01a0d147-e745-7ae2-8000-0123456789ab";
-        let id = session(HarnessKind::Codex, native).uuid(at(0));
-        assert_eq!(id.to_string(), native);
+        let id = session(HarnessKind::Codex, native).atuin_id(at(0));
+        assert_eq!(Uuid::from(id).to_string(), native);
+    }
+
+    /// Whatever a native id is, the atuin id is a UUIDv7: one that only looks like a v7 (another
+    /// variant) is not reused.
+    #[rstest]
+    fn any_native_id_gives_a_v7() {
+        proptest!(|(native in any::<u128>(), harness in 0u8..6)| {
+            let harness = match harness {
+                0 => HarnessKind::Unknown,
+                1 => HarnessKind::ClaudeCode,
+                2 => HarnessKind::Codex,
+                3 => HarnessKind::Copilot,
+                4 => HarnessKind::Opencode,
+                _ => HarnessKind::Pi,
+            };
+            let native = Uuid::from_u128(native).to_string();
+            let id = session(harness, &native).atuin_id(at(1_790_000_000_000));
+            prop_assert_eq!(Uuid::from(id).get_version(), Some(uuid::Version::SortRand));
+            prop_assert_eq!(Uuid::from(id).get_variant(), uuid::Variant::RFC4122);
+        });
     }
 
     #[rstest]
     fn a_later_start_moves_only_the_timestamp() {
         let s = session(HarnessKind::ClaudeCode, "s");
-        let (full, partial) = (s.uuid(at(1_000)), s.uuid(at(9_000)));
+        let (full, partial) = (s.atuin_id(at(1_000)), s.atuin_id(at(9_000)));
         assert_eq!((millis_of(full), millis_of(partial)), (1_000, 9_000));
-        assert_eq!(full.as_u128() << 48, partial.as_u128() << 48);
+        assert_eq!(Uuid::from(full).as_u128() << 48, Uuid::from(partial).as_u128() << 48);
     }
 
     #[rstest]
@@ -782,7 +928,7 @@ mod tests {
     #[case::most_of_a_year_early(-300 * 86_400_000)]
     fn an_opencode_id_gives_its_own_time(#[case] off_by: i64) {
         let (native, created) = OPENCODE;
-        let id = session(HarnessKind::Opencode, native).uuid(at(created + off_by));
+        let id = session(HarnessKind::Opencode, native).atuin_id(at(created + off_by));
         assert_eq!(millis_of(id), created);
     }
 
@@ -790,18 +936,21 @@ mod tests {
     #[case::not_hex("ses_zzzzzzzzzzzzabc")]
     #[case::too_short("ses_f2b6")]
     fn an_opencode_id_without_a_time_uses_the_start(#[case] native: &str) {
-        let id = session(HarnessKind::Opencode, native).uuid(at(1_234));
+        let id = session(HarnessKind::Opencode, native).atuin_id(at(1_234));
         assert_eq!(millis_of(id), 1_234);
     }
 
     #[rstest]
-    #[case::hyphenated("01a0d147-e7", true)]
-    #[case::simple("01a0d147e7", true)]
-    #[case::upper("01A0D147-E7", true)]
-    #[case::whole("01a0d147-e745-7ae2-8000-0123456789ab", true)]
+    #[case::empty("", true)]
+    #[case::odd_length("01a0d147e", true)]
+    #[case::upper("01A0D147E7", true)]
+    #[case::whole("01a0d147e7457ae280000123456789ab", true)]
     #[case::other("01a0d148", false)]
-    fn a_prefix_is_either_form(#[case] prefix: &str, #[case] matches: bool) {
-        let id = Uuid::parse_str("01a0d147-e745-7ae2-8000-0123456789ab").unwrap();
-        assert_eq!(uuid_has_prefix(id, prefix), matches);
+    #[case::hyphenated("01a0d147-e7", false)]
+    #[case::too_long("01a0d147e7457ae280000123456789ab0", false)]
+    fn a_prefix_names_the_ids_it_starts(#[case] prefix: &str, #[case] matches: bool) {
+        let id: AtuinSessionId = "01a0d147-e745-7ae2-8000-0123456789ab".parse().unwrap();
+        assert_eq!(id.to_string(), "01a0d147e7457ae280000123456789ab");
+        assert_eq!(id.has_prefix(prefix), matches);
     }
 }

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atuin_client::ai_session::{
-    AiSessionDatabase, AiSessionStore, Appended, BuildError, DbError, HarnessKind, HarnessSession,
-    Message, PushError, ReprojectProgress, SearchTerms, Session, SessionFilter, SessionMatch,
+    AiSessionDatabase, AiSessionStore, Appended, AtuinSessionId, BuildError, DbError, HarnessKind,
+    HarnessSession, Message, PushError, ReprojectProgress, SearchTerms, Session, SessionFilter,
+    SessionMatch,
 };
 use atuin_client::record::sqlite_store::SqliteStore;
 use atuin_common::encryption::paseto_v4::Key;
@@ -183,7 +184,10 @@ impl Sink {
         }
         // Under the locks, the sidecar holds every row stored so far, so each row of a session
         // gets the id the first one did.
-        msg.session_uuid = self.sidecar.session_uuid(&msg.session, msg.timestamp).await?;
+        msg.atuin_id = Some(match self.sidecar.get_session(&msg.session).await? {
+            Some(session) => session.atuin_id,
+            None => AtuinSessionId::mint(msg.timestamp),
+        });
 
         // Pending from before the push: should the push fail, or this task panic, once the
         // record may be stored, the next capture's repair finds out whether it was, and projects
@@ -679,7 +683,7 @@ mod tests {
         TitleChange, TitleSource, ToolCallId, ToolResult, ToolUse, Usage,
     };
     use atuin_domain::record::{RecordId, RecordTag};
-    use futures::{StreamExt, TryStreamExt};
+    use futures::StreamExt;
     use rstest::rstest;
     use time::OffsetDateTime;
 
@@ -716,6 +720,7 @@ mod tests {
     #[tokio::test]
     async fn every_row_of_a_session_carries_its_first_rows_id() {
         let sink = Sink::new(mem_store().await, AiSessionDatabase::in_memory().await.unwrap());
+        let mut sub = sink.subscribe();
         let first = sample_message();
         let mut earlier = sample_message();
         earlier.id = RecordId(atuin_common::utils::uuid_v7());
@@ -725,12 +730,17 @@ mod tests {
         sink.append(first.clone()).await.unwrap();
         sink.append(earlier).await.unwrap();
 
-        let fixed = first.session.uuid(first.timestamp);
-        let messages: Vec<Message> =
-            sink.sidecar.messages(&first.session).try_collect().await.unwrap();
-        assert_eq!(messages.len(), 2);
-        assert!(messages.iter().all(|m| m.session_uuid == fixed));
-        assert_eq!(sink.sidecar.get_session(&first.session).await.unwrap().unwrap().uuid, fixed);
+        let fixed = sink.sidecar.get_session(&first.session).await.unwrap().unwrap().atuin_id;
+        let mut carried = Vec::new();
+        while carried.len() < 2 {
+            if let SessionTailEvent::Message(m) = sub.next().await.unwrap().unwrap() {
+                carried.push(m.atuin_id);
+            }
+        }
+        assert_eq!(carried, [Some(fixed), Some(fixed)]);
+        // Minted, not derived from the session.
+        assert_ne!(fixed, first.session.atuin_id(first.timestamp));
+        assert_eq!(uuid::Uuid::from(fixed).get_version(), Some(uuid::Version::SortRand));
     }
 
     #[rstest]
@@ -785,7 +795,8 @@ mod tests {
         sanitize_message(&mut msg);
         // Capture stamps the local host, and the session's id.
         msg.host = Some(sink.records.host_id());
-        msg.session_uuid = msg.session.uuid(msg.timestamp);
+        msg.atuin_id =
+            Some(sink.sidecar.get_session(&msg.session).await.unwrap().unwrap().atuin_id);
         assert_eq!(msg.content.len(), 4);
         assert_eq!(msg.content[3], Content::ReasoningSummary { tokens: None });
         assert_eq!(msg.content[0], Content::Text("AWS_SECRET_ACCESS_KEY=****".to_owned()));
@@ -809,8 +820,9 @@ mod tests {
             sink.sidecar.get_session(&msg.session).await.unwrap().unwrap().title,
             msg.session_title,
         );
-        // The projection keeps titles on sessions rather than individual messages.
+        // The projection keeps titles and ids on sessions rather than individual messages.
         let title = msg.session_title.take();
+        msg.atuin_id = None;
         let mut messages = Box::pin(sink.sidecar.messages(&msg.session));
         assert_eq!(messages.next().await.unwrap().unwrap(), msg);
 

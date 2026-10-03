@@ -8,11 +8,12 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use atuin_client::ai_session::{HarnessKind, HarnessSession, SessionFilter as DbFilter};
+use atuin_client::ai_session::{
+    AtuinSessionId, HarnessKind, HarnessSession, SessionFilter as DbFilter,
+};
 use atuin_common::harnesstools::rehydrate::RehydrateSession;
 use atuin_common::harnesstools::session::Usage;
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 /// What to list. The picker resolves its filter mode and query tokens into the database's filter,
 /// so a source never needs to know about modes or the current directory.
@@ -79,8 +80,8 @@ impl Snippet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionRow {
     pub handle: HarnessSession,
-    /// Atuin's id for the session ([`atuin_client::ai_session::Session::uuid`]).
-    pub uuid: Uuid,
+    /// Atuin's id for the session ([`atuin_client::ai_session::Session::atuin_id`]).
+    pub atuin_id: AtuinSessionId,
     /// The session this one was forked or spawned from.
     pub parent: Option<HarnessSession>,
     pub relation: Relation,

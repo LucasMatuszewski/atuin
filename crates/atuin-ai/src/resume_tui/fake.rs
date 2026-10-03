@@ -45,7 +45,7 @@ pub fn context() -> ResumeContext {
 pub fn row(harness: HarnessKind, id: &str, title: &str) -> SessionRow {
     let started_at = now() - Duration::hours(1);
     SessionRow {
-        uuid: handle(harness, id).uuid(started_at),
+        atuin_id: handle(harness, id).atuin_id(started_at),
         handle: handle(harness, id),
         parent: None,
         relation: Relation::Root,
@@ -129,7 +129,7 @@ fn build(spec: Spec, relation: Relation, parent: Option<&SessionRow>) -> FakeSes
     };
     FakeSession {
         row: SessionRow {
-            uuid: handle(spec.harness, spec.id).uuid(updated_at - spec.duration),
+            atuin_id: handle(spec.harness, spec.id).atuin_id(updated_at - spec.duration),
             handle: handle(spec.harness, spec.id),
             parent: parent.map(|p| p.handle.clone()),
             relation,
@@ -806,7 +806,9 @@ impl SessionSource for FakeSource {
         Ok(self
             .sessions
             .iter()
-            .filter(|s| s.row.handle.session.as_ref().starts_with(id))
+            .filter(|s| {
+                s.row.handle.session.as_ref().starts_with(id) || s.row.atuin_id.has_prefix(id)
+            })
             .map(|s| s.row.clone())
             .collect())
     }
