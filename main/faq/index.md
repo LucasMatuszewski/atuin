@@ -6,11 +6,11 @@ IDEs like RustRover, PyCharm, VS Code, and others often start non-interactive sh
 
 To fix this, configure your IDE to start an interactive shell (for example, `/bin/bash -i` instead of `/bin/bash`).
 
-See [Shell Integration and Interoperability](https://docs.atuin.sh/guide/shell-integration/index.md) for detailed instructions.
+See [Shell Integration and Interoperability](https://docs.atuin.sh/latest/guide/shell-integration/index.md) for detailed instructions.
 
 ## How do I exclude certain commands from my history?
 
-Use the `history_filter` option in `~/.config/atuin/config.toml`:
+Use the `history_filter` option in `~/.atuin/config.toml`:
 
 ```
 history_filter = [
@@ -21,35 +21,25 @@ history_filter = [
 
 You can also exclude commands by directory with `cwd_filter`, or prefix individual commands with a space.
 
-See [Excluding Commands from History](https://docs.atuin.sh/guide/excluding-commands/index.md) for more options.
+See [Keeping Secrets Out of Atuin](https://docs.atuin.sh/latest/guide/excluding-commands/index.md) for more options.
 
 ## How do I remove the default up arrow binding?
 
-Open your shell config file, find the line containing `atuin init`.
-
-Add `--disable-up-arrow`, e.g.:
+Run:
 
 ```
-eval "$(atuin init zsh --disable-up-arrow)"
+atuin setup --only --no-up-arrow
 ```
 
-See [key binding](https://docs.atuin.sh/configuration/key-binding/index.md) for more
+Setup writes `bind_up_arrow = false` to your config, and new shells pick it up.
 
-## How do I remove the default question mark binding for Atuin AI?
-
-Open your shell config file, find the line containing `atuin init`.
-
-Add `--disable-ai`, e.g.:
-
-```
-eval "$(atuin init zsh --disable-ai)"
-```
+See [key binding](https://docs.atuin.sh/latest/configuration/key-binding/index.md) for more
 
 ## How do I edit a command instead of running it immediately?
 
 Press tab! By default, enter will execute a command, and tab will insert it ready for editing.
 
-You can make `enter` edit a command by putting `enter_accept = false` into your config file (`~/.config/atuin/config.toml`)
+You can make `enter` edit a command by putting `enter_accept = false` into your config file (`~/.atuin/config.toml`)
 
 ## How do I delete my account?
 
@@ -69,30 +59,30 @@ We don't currently have a password reset system. As long as you're still logged 
 
 That's the update checker. At most once per hour, Atuin checks `https://api.atuin.sh` for the latest release, and lets you know if you're out of date. It's a version lookup — no history or personal data is involved.
 
-To turn it off, add this to `~/.config/atuin/config.toml`:
+To turn it off, add this to `~/.atuin/config.toml`:
 
 ```
 update_check = false
 ```
 
-With the [update check](https://docs.atuin.sh/configuration/config/#update_check) turned off and sync not set up, Atuin makes no network requests of its own.
+With the [update check](https://docs.atuin.sh/latest/configuration/config/#update_check) turned off and sync not set up, Atuin makes no network requests of its own.
 
 If you'd rather the code wasn't in the binary at all, build from source without the default features:
 
 ```
-cargo build --release --no-default-features --features client,daemon,clipboard
+cargo build --release --no-default-features --features client,daemon
 ```
 
 This compiles out the update checker, the sync commands, and AI.
 
 ## I didn't set up sync, and now I have to reinstall my system!
 
-If you have a backup of `~/.local/share/atuin`, you can import it by:
+If you have a backup of your data directory (`~/.atuin/data`, or `~/.local/share/atuin` for older installs), you can import it by:
 
-1. disabling Atuin by commenting out the shell integration; for example, for bash it's `eval "$(atuin init bash)"`
-1. copying the backup to `~/.local/share/atuin`
-1. reenabling Atuin
-1. setting up sync!
+1. disabling Atuin with `atuin setup --only --no-shell-history`
+1. copying the backup to `~/.atuin/data`
+1. reenabling Atuin with `atuin setup --only --shell-history`
+1. setting up sync with `atuin setup --sync cloud`!
 
 ## Alternative projects
 

@@ -2,7 +2,9 @@
 
 ## `atuin account`
 
-Manage your sync account. This page is the command reference. For a walkthrough of registering and logging in, see [Setting up Sync](https://docs.atuin.sh/guide/sync/index.md).
+Manage your sync account. This page is the command reference. For a walkthrough of registering and logging in, see [Setting up Sync](https://docs.atuin.sh/latest/guide/sync/index.md).
+
+To sign this machine in to Atuin Cloud, run `atuin setup --sync cloud`. Setup opens your browser to sign in, and asks for your encryption key only when your account has data that this machine's key can't read. Use the commands on this page to sign in to a server of your own, and for unattended logins.
 
 `atuin register`, `atuin login`, and `atuin logout` are shorthand for the corresponding `atuin account` subcommands.
 
@@ -16,13 +18,13 @@ Create an account on the configured sync server.
 atuin account register -u <USERNAME> -e <EMAIL> -p <PASSWORD>
 ```
 
-| Flag              | Description                                                                                                     |
-| ----------------- | --------------------------------------------------------------------------------------------------------------- |
-| `--username`/`-u` | Your desired username. Must be unique, alphanumerics and hyphens only                                           |
-| `--email`/`-e`    | Used only for important notifications, such as security issues                                                  |
-| `--password`/`-p` | Omit this and Atuin asks for it instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
+| Flag              | Description                                                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `--username`/`-u` | Your desired username. Must be unique, alphanumerics and hyphens only                                                 |
+| `--email`/`-e`    | Used only for important notifications, such as security issues                                                        |
+| `--password`/`-p` | Omit this and Atuin asks for it twice instead, keeping it out of your shell history. Pass `-` to read it from `stdin` |
 
-Registering logs you in and generates your encryption key. Save the key — see [`atuin key`](https://docs.atuin.sh/reference/sync/#key).
+Registering logs you in and generates your encryption key. Save the key — see [`atuin key`](https://docs.atuin.sh/latest/reference/sync/#key).
 
 ### `atuin account login`
 
@@ -66,7 +68,7 @@ atuin account change-password
 | Flag                      | Description                                                  |
 | ------------------------- | ------------------------------------------------------------ |
 | `--current-password`/`-c` | Omit and Atuin asks for it                                   |
-| `--new-password`/`-n`     | Omit and Atuin asks for it                                   |
+| `--new-password`/`-n`     | Omit and Atuin asks for it twice                             |
 | `--totp-code`/`-t`        | Your two-factor authentication code, if your account has 2FA |
 
 This changes your account password only. Your encryption key is unaffected, and other machines stay logged in.
